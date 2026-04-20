@@ -1,67 +1,92 @@
-# Term Data Store
+# prc/term-data-store
 
-> Create a one-to-one relationships between posts and terms and keep them in sync.
+![Tests](https://github.com/pewresearch/term-data-store/actions/workflows/test.yml/badge.svg)
 
-[![Support Level](https://img.shields.io/badge/support-archived-red.svg)](#support-level) [![MIT License](https://img.shields.io/github/license/10up/term-data-store.svg)](https://github.com/10up/term-data-store/blob/master/LICENSE)
+Establishes 1:1 synced relationships between WordPress taxonomy terms and custom post type posts. Forked from [10up/term-data-store](https://github.com/10up/term-data-store) (original author: John P. Bloch), modified to enforce stronger ID-based relationships via post and term meta and to optionally rewrite post permalinks to the related term archive.
 
-> [!CAUTION]
-> As of 12 April 2024, this project is archived and no longer being actively maintained.
+## Install
 
-## How to Use
+```bash
+composer require prc/term-data-store
+```
 
-### 1. Register a custom post type
+The library is loaded via Composer's `autoload.files`, so the `PRC\TDS\*` functions are available as soon as the consuming plugin or theme loads `vendor/autoload.php` (or [Jetpack Autoloader](https://github.com/Automattic/jetpack-autoloader)).
+
+## What it does
+
+When a relationship is registered between a post type and a taxonomy:
+
+- Creating a **term** automatically creates a matching **post** of the related post type.
+- Creating a **post** automatically creates a matching **term** in the related taxonomy.
+- Each entity stores the other's ID in meta (`tds_post_id` on the term, `tds_term_id` on the post), guaranteeing a persistent, queryable link even when names or slugs change.
+- Hierarchical relationships are mirrored: a child term gets a child post (and vice versa).
+- Optionally rewrites post permalinks to point to the related term archive.
+
+## Core functions
 
 ```php
-$post_type_name    = 'show_pt';
-$post_type_options = array();
+use function PRC\TDS\add_relationship;
+use function PRC\TDS\get_related_post;
+use function PRC\TDS\get_related_term;
 
-register_post_type(
-	$post_type_name, $post_type_options
-);
+add_relationship( 'my-post-type', 'my-taxonomy' );
+
+$post = get_related_post( $term_id, 'my-taxonomy' );
+
+$term = get_related_term( $post_id );
 ```
 
-### 2. Register a taxonomy
+## Usage example
 
 ```php
-$taxonomy_name      = 'show_tax';
-$taxonomy_options   = array();
-$post_types         = array( 'post' );
+use function PRC\TDS\add_relationship;
 
-register_taxonomy(
-	$taxonomy_name, $post_types, $taxonomy_options
-);
+// Call after both the post type and taxonomy are registered.
+add_action( 'init', function () {
+    add_relationship( 'research-team', 'researcher' );
+}, 20 );
 ```
 
-### 3. Create the relationship between the post type and taxonomy
+Each `researcher` term will then have a corresponding `research-team` post, and vice versa.
+
+To register the relationship without permalink rewrites, pass `false` as the third argument:
 
 ```php
-\TDS\add_relationship( $post_type_name, $taxonomy_name );
+add_relationship( 'research-team', 'researcher', false );
 ```
 
-### 4. Create a post or term
+## Migrating from `TDS\`
 
-Creating a post named "The Tick" in the post type will create a corresponding term named "The Tick" in the taxonomy. The reverse will happen if you create a term in the taxonomy.
+This fork moved the public namespace from `TDS\` (upstream 10up) to `PRC\TDS\`. Update call sites and `use` statements:
 
-## Unit Tests
-
-TDS has a full suite of unit tests to verify expected behavior. To run them, you'll first need to install the composer dependencies:
-
-```sh
-composer update
+```diff
+- use TDS;
+- TDS\add_relationship( 'research-team', 'researcher' );
++ use function PRC\TDS\add_relationship;
++ add_relationship( 'research-team', 'researcher' );
 ```
 
-Once you have those installed, run phpunit:
+The function names, signatures, hooks (`tds_balancing_*` filters), and meta keys (`tds_post_id`, `tds_term_id`) are unchanged.
 
-```sh
-vendor/bin/phpunit
+## Notes
+
+- `add_relationship()` must be called **after** both the post type and taxonomy are registered.
+- Throws `Invalid_Input_Exception` if either the post type or taxonomy does not exist at call time, or if either is already part of another relationship.
+- Permalink rewriting is enabled by default; pass `false` as the third argument to `add_relationship()` to disable it.
+- Deleting a post deletes the related term and vice versa, via `before_delete_post` and `pre_delete_term` hooks.
+
+## Development & tests
+
+Tests run inside a [`@wordpress/env`](https://www.npmjs.com/package/@wordpress/env) container so the integration suite has a real WordPress to work against.
+
+```bash
+composer install
+npm install
+npm run env:start
+npm run env:install-tests   # one-time
+npm test                     # unit + integration
 ```
 
-## Support Level
+## License
 
-**Archived:** This project is no longer maintained by 10up. We are no longer responding to Issues or Pull Requests unless they relate to security concerns. We encourage interested developers to fork this project and make it their own!
-
-## Like what you see?
-
-<p align="center">
-<a href="http://10up.com/contact/"><img src="https://10up.com/uploads/2016/10/10up-Github-Banner.png" width="850"></a>
-</p>
+GPL-2.0-or-later. Original 10up code distributed under MIT (preserved in [`LICENSE`](LICENSE)).
