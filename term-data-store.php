@@ -1,16 +1,29 @@
 <?php
 /**
- * Establish a relationship between a taxonomy and a custom post type such that
- * there is a one to one relation between each taxonomy term and cpt post.
+ * PRC Term Data Store
  *
- * add_relationship() sets up the relationships
- * get_related_post() returns term's post for storing and returning related meta
- * get_related_term() returns related term (for ex: to base a related posts query on) if we are displaying that post
+ * Forked from 10up/term-data-store (original author: John P. Bloch).
+ * Maintained by Pew Research Center as `prc/term-data-store` under the
+ * `PRC\TDS` namespace, with stronger ID-based meta linking, hierarchical
+ * term handling, and optional permalink rewrites.
  *
+ * Establishes a relationship between a taxonomy and a custom post type such
+ * that there is a one-to-one relation between each taxonomy term and CPT post.
+ *
+ *   add_relationship()   sets up the relationships
+ *   get_related_post()   returns a term's post for storing and returning related meta
+ *   get_related_term()   returns the related term (e.g. to base a related posts query on)
+ *
+ * @package PRC\TDS
+ * @license GPL-2.0-or-later
  */
-namespace TDS;
 
-if ( ! function_exists( '\TDS\add_relationship' ) ) {
+namespace PRC\TDS;
+
+use WP_Error;
+use WP_Query;
+
+if ( ! function_exists( '\PRC\TDS\add_relationship' ) ) {
 
 	class General_Exception extends \Exception {
 	}
@@ -35,6 +48,10 @@ if ( ! function_exists( '\TDS\add_relationship' ) ) {
 	 * Then it adds a hook for create_$taxonomy. The callback for the hook is the
 	 * return value from get_create_term_hook().
 	 *
+	 * Optionally, this function can also add hooks to modify post permalinks to point
+	 * to their related term archives. This is controlled by the $enable_permalink_rewrites
+	 * parameter, which defaults to true for backward compatibility.
+	 *
 	 * Finally, this function adds the relationship to the get_relationship static
 	 * variable by providing the post_type as the first argument and the taxonomy as
 	 * the second.
@@ -44,13 +61,17 @@ if ( ! function_exists( '\TDS\add_relationship' ) ) {
 	 * @uses get_relationship()
 	 * @uses add_action() Adds the return of get_save_post_hook() to save_post (2 arguments)
 	 * @uses add_action() Adds the return of get_create_term_hook() to "create_$taxonomy"
+	 * @uses add_filter() Optionally adds permalink modification hooks
 	 *
 	 * @throws Invalid_Input_Exception If either post_type or taxonomy is invalid
 	 *
 	 * @param string $post_type The post type slug
 	 * @param string $taxonomy  The taxonomy slug
+	 * @param bool   $enable_permalink_rewrites Optional. Whether to enable automatic permalink rewrites. Default true.
+	 *
+	 * @return string The relationship
 	 */
-	function add_relationship( $post_type, $taxonomy ) {
+	function add_relationship( $post_type, $taxonomy, $enable_permalink_rewrites = true ) {
 
 		if ( ! get_post_type_object( $post_type ) ) {
 			throw new Invalid_Input_Exception( __FUNCTION__ . '() invalid post_type input.' );
@@ -77,8 +98,31 @@ if ( ! function_exists( '\TDS\add_relationship' ) ) {
 		add_action( 'before_delete_post', get_delete_post_hook( $post_type, $taxonomy ) );
 		add_action( 'pre_delete_term', get_delete_term_hook( $post_type, $taxonomy ), 10, 2 );
 
-		get_relationship( $post_type, $taxonomy );
+		// Optionally add permalink rewrite hooks to redirect single posts to term archives.
+		if ( $enable_permalink_rewrites ) {
+			add_filter( 'post_link', get_post_link_hook( $post_type, $taxonomy ), 20, 2 );
+			add_filter( 'post_type_link', get_post_type_link_hook( $post_type, $taxonomy ), 20, 2 );
+		}
 
+		$relationship = get_relationship( $post_type, $taxonomy );
+		return $relationship;
+	}
+
+	function get_taxonomy_term_by_meta( $taxonomy, $meta_key, $meta_value ) {
+		$term = get_terms(
+			array(
+				'taxonomy'   => $taxonomy,
+				'meta_key'   => $meta_key,
+				'meta_value' => $meta_value,
+				'hide_empty' => false,
+			)
+		);
+
+		if ( $term && ! is_wp_error( $term ) ) {
+			return $term[0];
+		}
+
+		return null;
 	}
 
 	/**
@@ -102,11 +146,11 @@ if ( ! function_exists( '\TDS\add_relationship' ) ) {
 		static $post_type_relationships = array();
 
 		if ( isset( $set ) ) {
-			return $post_type_relationships[$for] = $set;
+			return $post_type_relationships[ $for ] = $set;
 		}
 
-		if ( ! empty( $post_type_relationships[$for] ) ) {
-			return $post_type_relationships[$for];
+		if ( ! empty( $post_type_relationships[ $for ] ) ) {
+			return $post_type_relationships[ $for ];
 		}
 
 		$search = array_search( $for, $post_type_relationships );
@@ -115,7 +159,107 @@ if ( ! function_exists( '\TDS\add_relationship' ) ) {
 		}
 
 		return null;
+	}
 
+	function establish_post_term_connection( $post_type, $taxonomy, $post, $post_id ) {
+		if ( apply_filters( 'tds_balancing_from_post', balancing_relationship(), $post_type, $taxonomy, $post ) ) {
+			return;
+		}
+
+		if ( empty( $post ) || $post_type !== $post->post_type || ( 'publish' !== $post->post_status ) ) {
+			return;
+		}
+
+		balancing_relationship( true );
+
+		// Key off term id -> post id to prevent duplicates if name change occurs.
+		$term    = false;
+		$term_id = get_post_meta( $post_id, 'tds_term_id', true );
+		if ( function_exists( 'wpcom_vip_get_term_by' ) && ! empty( $term_id ) ) {
+			$term = wpcom_vip_get_term_by( 'term_id', $term_id, $taxonomy, ARRAY_A );
+		} elseif ( ! empty( $term_id ) ) {
+			$term = get_term_by( 'term_id', $term_id, $taxonomy, ARRAY_A );
+		}
+
+		$term_meta = null;
+		$post_meta = null;
+
+		if ( ! $term ) {
+			$term = wp_insert_term( $post->post_title, $taxonomy, array( 'slug' => $post->post_name ) );
+			if ( is_wp_error( $term ) ) {
+				balancing_relationship( false );
+				if ( extension_loaded( 'newrelic' ) && function_exists( 'newrelic_notice_error' ) ) {
+					\newrelic_notice_error( 'Error creating a term: ' . implode( ', ', $term->get_error_messages() ) . ' Slug: ' . $post->post_name . ' / Title: ' . $post->post_title );
+				} else {
+					throw new WP_Error( 'term_insert_error', 'Error creating a term: ' . implode( ', ', $term->get_error_messages() ) . ' Slug: ' . $post->post_name . ' / Title: ' . $post->post_title );
+				}
+			}
+			$term_meta = update_term_meta( $term['term_id'], 'tds_post_id', $post_id );
+			$post_meta = update_post_meta( $post_id, 'tds_term_id', $term['term_id'] );
+		} else {
+			if ( is_object( $term ) ) {
+				$term = (array) $term;
+			}
+
+			// Quick check if the term name or slug should be updated.
+			$update = false;
+			if ( $term['name'] !== $post->post_title ) {
+				$term['name'] = $post->post_title;
+				$update       = true;
+			}
+
+			if ( $term['slug'] !== $post->post_name ) {
+				$term['slug'] = $post->post_name;
+				$update       = true;
+			}
+
+			if ( $update ) {
+				$term = wp_update_term( $term['term_id'], $taxonomy, $term );
+			}
+
+			if ( is_wp_error( $term ) ) {
+				balancing_relationship( false );
+				$error_msg = 'Error updating a post -> term: ' . implode( ', ', $term->get_error_messages() ) . ' Slug: ' . $post->post_name . ' / Title: ' . $post->post_title;
+				if ( extension_loaded( 'newrelic' ) && function_exists( 'newrelic_notice_error' ) ) {
+					\newrelic_notice_error( $error_msg );
+				} else {
+					throw new General_Exception( $error_msg );
+				}
+			}
+		}
+
+		// Check to see if this post has a parent, if it does and it's term does not, then we should get the parent posts's matching term id and then set this term's parent to it...
+		if ( $post->post_parent > 0 ) {
+			$parent_post = get_post( $post->post_parent );
+			if ( $parent_post ) {
+				$parent_term = get_related_term( $parent_post );
+				if ( $parent_term ) {
+					$parent_term_id = $parent_term->term_id;
+					$term           = wp_update_term(
+						$term['term_id'],
+						$taxonomy,
+						array(
+							'parent' => $parent_term_id,
+						)
+					);
+				}
+			}
+		} elseif ( $term['parent'] > 0 ) {
+			$parent_term = get_term( $term['parent'], $taxonomy );
+			$parent_post = get_related_post( $parent_term->term_id, $taxonomy );
+			if ( $parent_post ) {
+				$post->post_parent = $parent_post->ID;
+				$post              = wp_update_post(
+					array(
+						'ID'          => $post->ID,
+						'post_parent' => $post->post_parent,
+					)
+				);
+			}
+		}
+
+		wp_set_object_terms( $post->ID, (int) $term['term_id'], $taxonomy );
+		balancing_relationship( false );
 	}
 
 	/**
@@ -137,11 +281,10 @@ if ( ! function_exists( '\TDS\add_relationship' ) ) {
 		static $balancing_status = false;
 
 		if ( func_num_args() ) {
-			$balancing_status = (boolean) func_get_arg( 0 );
+			$balancing_status = (bool) func_get_arg( 0 );
 		}
 
 		return $balancing_status;
-
 	}
 
 	/**
@@ -178,51 +321,24 @@ if ( ! function_exists( '\TDS\add_relationship' ) ) {
 	 * @return \Closure The callback
 	 */
 	function get_save_post_hook( $post_type, $taxonomy ) {
-
 		static $existing_closures;
 		if ( ! isset( $existing_closures ) ) {
 			$existing_closures = array();
 		}
 
 		$md5 = md5( $post_type . '|' . $taxonomy );
-		if ( isset( $existing_closures[$md5] ) ) {
-			return $existing_closures[$md5];
+
+		if ( isset( $existing_closures[ $md5 ] ) ) {
+			return $existing_closures[ $md5 ];
 		}
 
 		$closure = function ( $post_id, $post ) use ( $post_type, $taxonomy ) {
-			if ( apply_filters( 'tds_balancing_from_post', balancing_relationship(), $post_type, $taxonomy, $post ) ) {
-				return;
-			}
-			if ( empty( $post ) || $post_type !== $post->post_type || ( 'publish' !== $post->post_status ) || get_the_terms( $post_id, $taxonomy ) ) {
-				return;
-			}
-			balancing_relationship( true );
-
-			if ( function_exists( 'wpcom_vip_get_term_by' ) ) {
-				$term = wpcom_vip_get_term_by( 'slug', $post->post_name, $taxonomy, ARRAY_A );
-			} else {
-				$term = get_term_by( 'slug', $post->post_name, $taxonomy, ARRAY_A );
-			}
-
-			if( !$term )
-			{
-				$term = wp_insert_term( $post->post_title, $taxonomy, array( 'slug' => $post->post_name ) );
-				if( is_wp_error( $term ) ) {
-					throw new General_Exception( 'Error creating a term: ' . implode( ', ', $term->get_error_messages() ) . ' Slug: ' . $post->post_name . ' / Title: ' . $post->post_title );
-				}
-			}
-
-			if( is_object( $term ) ) {
-				$term = (array) $term;
-			}
-
-			wp_set_object_terms( $post->ID, (int) $term['term_id'], $taxonomy );
-			balancing_relationship( false );
+			establish_post_term_connection( $post_type, $taxonomy, $post, $post_id );
 		};
 
-		$existing_closures[$md5] = $closure;
-		return $closure;
+		$existing_closures[ $md5 ] = $closure;
 
+		return $closure;
 	}
 
 	/**
@@ -267,8 +383,8 @@ if ( ! function_exists( '\TDS\add_relationship' ) ) {
 		}
 
 		$md5 = md5( $post_type . '|' . $taxonomy );
-		if ( isset( $existing_closures[$md5] ) ) {
-			return $existing_closures[$md5];
+		if ( isset( $existing_closures[ $md5 ] ) ) {
+			return $existing_closures[ $md5 ];
 		}
 
 		$closure = function ( $term_id ) use ( $post_type, $taxonomy ) {
@@ -279,7 +395,8 @@ if ( ! function_exists( '\TDS\add_relationship' ) ) {
 				return;
 			}
 			balancing_relationship( true );
-			$term_objects = get_objects_in_term( $term_id, $taxonomy );
+			$term_objects        = get_objects_in_term( $term_id, $taxonomy );
+			$matched_term_object = null;
 
 			$create_post = true;
 
@@ -287,12 +404,13 @@ if ( ! function_exists( '\TDS\add_relationship' ) ) {
 			if ( ! empty( $term_objects ) ) {
 				foreach ( $term_objects as $term_object ) {
 					if ( $post_type === get_post_type( $term_object ) ) {
-						$create_post = false;
+						$create_post         = false;
+						$matched_term_object = $term_object;
 						break;
 					}
 				}
 			}
-			
+
 			$term = get_term( $term_id, $taxonomy );
 
 			// If no terms were found, then don't create a post
@@ -301,20 +419,64 @@ if ( ! function_exists( '\TDS\add_relationship' ) ) {
 			}
 
 			if ( true === $create_post ) {
-				$post_id = wp_insert_post( array(
-					'post_type' => $post_type
-				, 'post_title'  => $term->name
-				, 'post_name'   => $term->slug
-				, 'post_status' => 'publish'
-				) );
+				$post_id   = wp_insert_post(
+					array(
+						'post_type'   => $post_type,
+						'post_title'  => $term->name,
+						'post_name'   => $term->slug,
+						'post_status' => 'publish',
+						'meta_input'  => array(
+							'tds_term_id' => $term->term_id,
+						),
+					)
+				);
+				$term_meta = update_term_meta( $term->term_id, 'tds_post_id', $post_id );
 				wp_set_object_terms( $post_id, $term_id, $taxonomy );
+			} elseif ( $matched_term_object ) {
+				$post = get_post( $matched_term_object );
+
+				if ( null === $post ) {
+					throw new General_Exception( 'Error getting post for term update:  Slug: ' . $term->slug . ' / Title: ' . $term->name );
+				}
+
+				// Quick check if the post title or post_name should be updated.
+				if ( $term->name !== $post->post_title || $term->slug !== $post->post_name ) {
+					$post->post_title = $term->name;
+					$post->post_name  = $term->slug;
+					$post             = wp_update_post(
+						array(
+							'ID'         => $post->ID,
+							'post_title' => $post->post_title,
+							'post_name'  => $post->post_name,
+						)
+					);
+				}
+
+				// Check for and enforce a parent post relationship the same as the term relationship.
+				if ( $term->parent > 0 && $post->post_parent === 0 ) {
+					$parent_term = get_term( $term->parent, $taxonomy );
+					$parent_post = get_related_post( $parent_term->term_id, $taxonomy );
+					if ( $parent_post ) {
+						$post->post_parent = $parent_post->ID;
+						$post              = wp_update_post(
+							array(
+								'ID'          => $post->ID,
+								'post_parent' => $post->post_parent,
+							)
+						);
+					}
+				}
+
+				if ( is_wp_error( $post ) ) {
+					throw new General_Exception( 'Error updating a term -> post: ' . implode( ', ', $post->get_error_messages() ) . ' Slug: ' . $term->slug . ' / Title: ' . $term->name );
+				}
 			}
+
 			balancing_relationship( false );
 		};
 
-		$existing_closures[$md5] = $closure;
+		$existing_closures[ $md5 ] = $closure;
 		return $closure;
-
 	}
 
 	/**
@@ -354,18 +516,23 @@ if ( ! function_exists( '\TDS\add_relationship' ) ) {
 			return null;
 		}
 
-		$posts = new \WP_Query( array(
-			'post_type'           => $post_type,
-			'posts_per_page'      => 1,
-			'tax_query'           => array( array(
-				'taxonomy'        => $term->taxonomy,
-				'field'           => 'id',
-				'terms'           => $term->term_id
-			) ),
-			'ignore_sticky_posts' => true,
-			'include_children'    => false,
-			'no_found_rows'       => true
-		) );
+		$posts = new WP_Query(
+			array(
+				'post_type'           => $post_type,
+				'posts_per_page'      => 1,
+				'post_status'         => array( 'publish', 'draft' ),
+				'tax_query'           => array(
+					array(
+						'taxonomy'         => $term->taxonomy,
+						'field'            => 'id',
+						'terms'            => $term->term_id,
+						'include_children' => false,
+					),
+				),
+				'ignore_sticky_posts' => true,
+				'no_found_rows'       => true,
+			)
+		);
 
 		return $posts->post_count == 0 ? null : $posts->post;
 	}
@@ -393,7 +560,7 @@ if ( ! function_exists( '\TDS\add_relationship' ) ) {
 			return;
 		}
 
-	    $terms = get_the_terms( $post->ID, get_relationship( $post->post_type ) );
+		$terms = get_the_terms( $post->ID, get_relationship( $post->post_type ) );
 
 		if ( is_wp_error( $terms ) || ! $terms ) {
 			return null;
@@ -404,7 +571,6 @@ if ( ! function_exists( '\TDS\add_relationship' ) ) {
 		}
 
 		return null;
-
 	}
 
 	/**
@@ -448,7 +614,7 @@ if ( ! function_exists( '\TDS\add_relationship' ) ) {
 			return $existing_closures[ $md5 ];
 		}
 
-		$closure = function( $post_id ) use ( $post_type, $taxonomy ) {
+		$closure = function ( $post_id ) use ( $post_type, $taxonomy ) {
 			if ( apply_filters( 'tds_balancing_from_delete_post', balancing_relationship(), $post_type, $taxonomy, $post_id ) ) {
 				return;
 			}
@@ -514,7 +680,7 @@ if ( ! function_exists( '\TDS\add_relationship' ) ) {
 			return $existing_closures[ $md5 ];
 		}
 
-		$closure = function( $deleted_term, $deleted_term_taxonomy ) use ( $post_type, $taxonomy ) {
+		$closure = function ( $deleted_term, $deleted_term_taxonomy ) use ( $post_type, $taxonomy ) {
 
 			if ( apply_filters( 'tds_balancing_from_delete_term', balancing_relationship(), $post_type, $taxonomy, $deleted_term ) ) {
 				return;
@@ -528,7 +694,7 @@ if ( ! function_exists( '\TDS\add_relationship' ) ) {
 
 			// Get post id on term deletion.
 			$post_id = 0;
-			$post = get_related_post( $deleted_term, $taxonomy );
+			$post    = get_related_post( $deleted_term, $taxonomy );
 
 			if ( is_a( $post, 'WP_Post' ) ) {
 				$post_id = $post->ID;
@@ -543,6 +709,126 @@ if ( ! function_exists( '\TDS\add_relationship' ) ) {
 
 		$existing_closures[ $md5 ] = $closure;
 
+		return $closure;
+	}
+
+	/**
+	 * Returns a closure to be used as the callback hooked to post_link
+	 *
+	 * This closure modifies the permalink for single posts to point to their
+	 * related term archive instead of the post type single page. This is useful
+	 * when the post type is used as a data store for the taxonomy and the
+	 * taxonomy archive is the primary way to view the content.
+	 *
+	 * The function stores references to the closures in a static variable using the
+	 * md5 hash of "$post_type|$taxonomy" to generate the key. If that value exists,
+	 * return it instead of creating a new copy.
+	 *
+	 * The closure that this function generates receives two arguments ($url and $post)
+	 * and does the following:
+	 *   If $post->post_type is $post_type and $post->post_status is 'publish':
+	 *     Get the related term using get_related_term() and return the term archive link
+	 *     using get_term_link(). If no term is found or there's an error, return the
+	 *     original URL.
+	 *
+	 * @uses get_related_term()
+	 * @uses get_term_link()
+	 *
+	 * @param string $post_type The post type slug
+	 * @param string $taxonomy  The taxonomy slug
+	 *
+	 * @return \Closure The callback
+	 */
+	function get_post_link_hook( $post_type, $taxonomy ) {
+		static $existing_closures;
+		if ( ! isset( $existing_closures ) ) {
+			$existing_closures = array();
+		}
+
+		$md5 = md5( $post_type . '|' . $taxonomy . '|post_link' );
+		if ( isset( $existing_closures[ $md5 ] ) ) {
+			return $existing_closures[ $md5 ];
+		}
+
+		$closure = function ( $url, $post ) use ( $post_type, $taxonomy ) {
+			if ( 'publish' !== $post->post_status ) {
+				return $url;
+			}
+
+			if ( $post_type === $post->post_type ) {
+				$term = get_related_term( $post );
+				if ( $term && ! is_wp_error( $term ) ) {
+					$term_link = get_term_link( $term, $taxonomy );
+					if ( ! is_wp_error( $term_link ) ) {
+						return $term_link;
+					}
+				}
+			}
+
+			return $url;
+		};
+
+		$existing_closures[ $md5 ] = $closure;
+		return $closure;
+	}
+
+	/**
+	 * Returns a closure to be used as the callback hooked to post_type_link
+	 *
+	 * This closure modifies the permalink for single posts to point to their
+	 * related term archive instead of the post type single page. This is useful
+	 * when the post type is used as a data store for the taxonomy and the
+	 * taxonomy archive is the primary way to view the content.
+	 *
+	 * The function stores references to the closures in a static variable using the
+	 * md5 hash of "$post_type|$taxonomy" to generate the key. If that value exists,
+	 * return it instead of creating a new copy.
+	 *
+	 * The closure that this function generates receives two arguments ($url and $post)
+	 * and does the following:
+	 *   If $post->post_type is $post_type and $post->post_status is 'publish':
+	 *     Get the related term using get_related_term() and return the term archive link
+	 *     using get_term_link(). If no term is found or there's an error, return the
+	 *     original URL.
+	 *
+	 * @uses get_related_term()
+	 * @uses get_term_link()
+	 *
+	 * @param string $post_type The post type slug
+	 * @param string $taxonomy  The taxonomy slug
+	 *
+	 * @return \Closure The callback
+	 */
+	function get_post_type_link_hook( $post_type, $taxonomy ) {
+		static $existing_closures;
+		if ( ! isset( $existing_closures ) ) {
+			$existing_closures = array();
+		}
+
+		$md5 = md5( $post_type . '|' . $taxonomy . '|post_type_link' );
+		if ( isset( $existing_closures[ $md5 ] ) ) {
+			return $existing_closures[ $md5 ];
+		}
+
+		$closure = function ( $url, $post ) use ( $post_type, $taxonomy ) {
+			if ( 'publish' !== $post->post_status ) {
+				return $url;
+			}
+
+			if ( $post_type === $post->post_type ) {
+				$term = get_related_term( $post );
+				if ( $term && ! is_wp_error( $term ) ) {
+					$term_link = get_term_link( $term, $taxonomy );
+					if ( ! is_wp_error( $term_link ) ) {
+						return $term_link;
+					}
+				}
+			}
+
+			return $url;
+		};
+
+		$existing_closures[ $md5 ] = $closure;
 		return $closure;
 	}
 
